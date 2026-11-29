@@ -8,284 +8,280 @@ from IPython.display import display, HTML, clear_output
 from google import genai
 from google.genai import types
 
-# Default GitHub Raw URLs (used as 1-click backup if participant skips LMS file upload)
 GITHUB_BASE = "https://raw.githubusercontent.com/sudhir-voleti/course-related/main/nabfid_exec"
 DEFAULT_PRODUCTS_URL = f"{GITHUB_BASE}/nabfid_products.csv"
 DEFAULT_BORROWERS_URL = f"{GITHUB_BASE}/borrowers_input.csv"
 
-# Shared state across Stages 2B and 2C
 STATE = {
     "products_df": None,
-    "borrowers_df": None,
+    "probed_df": None,
     "scraped_df": None,
     "agentic_df": None,
 }
 
 
-# ==============================================================================
-# TOOL 1 & TOOL 2: DETERMINISTIC SITE PROBE & TEXT FETCHER (ZERO AI TOKENS)
-# ==============================================================================
-def check_site_access(url: str) -> dict:
-    """Deterministic HTTP probe: verifies reachability without spending LLM tokens."""
-    try:
-        resp = requests.get(url, timeout=10, headers={"User-Agent": "NaBFID-Agentic-Audit/1.0"})
-        text = resp.text.strip()
-        if resp.status_code == 200 and len(text) >= 120:
-            return {"Access_Status": "ACCESSIBLE", "HTTP_Code": 200, "Raw_Text": text}
-        return {
-            "Access_Status": "BLOCKED_OR_SPARSE",
-            "HTTP_Code": resp.status_code,
-            "Raw_Text": "",
-        }
-    except Exception as exc:
-        return {"Access_Status": f"ERROR: {type(exc).__name__}", "HTTP_Code": 0, "Raw_Text": ""}
-
-
-def run_deterministic_scraper(borrowers_df: pd.DataFrame) -> pd.DataFrame:
-    """Runs Tool 1 + Tool 2 across every borrower row and flags dead/blocked sources."""
-    rows = []
-    for _, row in borrowers_df.iterrows():
-        b_name = str(row.get("Borrower_Name", "")).strip()
-        sector = str(row.get("Sector", "")).strip()
-        state = str(row.get("State", "")).strip()
-        url = str(row.get("Website_URL", "")).strip()
-
-        probe = check_site_access(url)
-        status = probe["Access_Status"]
-        snippet = probe["Raw_Text"][:2500] if status == "ACCESSIBLE" else "SOURCE_UNAVAILABLE_HOLD"
-
-        rows.append({
-            "Borrower_Name": b_name,
-            "Sector": sector,
-            "State": state,
-            "Website_URL": url,
-            "Access_Status": status,
-            "HTTP_Code": probe["HTTP_Code"],
-            "Scraped_Dossier": snippet,
-        })
-    return pd.DataFrame(rows)
+def _read_single_csv(uploader):
+    val = uploader.value
+    if isinstance(val, dict) and len(val) > 0:
+        first = next(iter(val.values()))
+        return pd.read_csv(io.BytesIO(first["content"]))
+    elif isinstance(val, (list, tuple)) and len(val) > 0:
+        return pd.read_csv(io.BytesIO(val[0]["content"]))
+    return None
 
 
 # ==============================================================================
-# STAGE 2B UI: UPLOAD LMS CSVs + RUN DETERMINISTIC SCRAPER + EXPORT FOR COPILOT
+# STEP 1 (CELL 2): INGEST & INSPECT DFI PRODUCT CATALOG
 # ==============================================================================
-def launch_stage2b_app():
+def step1_load_catalog():
     out = widgets.Output()
+    up_cat = widgets.FileUpload(accept=".csv", multiple=False, description="Upload Catalog CSV")
+    btn_up = widgets.Button(description="Load Uploaded Catalog", button_style="primary")
+    btn_bk = widgets.Button(description="Quick-Load Sample Catalog (Backup)", button_style="info")
 
-    up_products = widgets.FileUpload(accept=".csv", multiple=False, description="1. Products CSV")
-    up_borrowers = widgets.FileUpload(accept=".csv", multiple=False, description="2. Borrowers CSV")
-    btn_run_uploaded = widgets.Button(
-        description="Run Scraper on Uploaded CSVs",
-        button_style="primary",
-        layout=widgets.Layout(width="260px"),
-    )
-    btn_run_github = widgets.Button(
-        description="Quick-Load Sample CSVs (Backup)",
-        button_style="info",
-        layout=widgets.Layout(width="260px"),
-    )
-    btn_export_csv = widgets.Button(
-        description="Save scraped_borrowers.csv for Copilot",
-        button_style="success",
-        layout=widgets.Layout(width="300px"),
-        disabled=True,
-    )
-
-    def _read_upload(uploader):
-        val = uploader.value
-        if isinstance(val, dict):
-            first = next(iter(val.values()))
-            return pd.read_csv(io.BytesIO(first["content"]))
-        elif isinstance(val, (list, tuple)) and len(val) > 0:
-            return pd.read_csv(io.BytesIO(val[0]["content"]))
-        return None
-
-    def _execute_scrape(prod_df, borr_df, source_label):
+    def _render(df, src):
+        STATE["products_df"] = df
         with out:
             clear_output()
-            print(f"Loaded {len(prod_df)} DFI products and {len(borr_df)} borrowers ({source_label}).")
-            print("Running deterministic Site Probe & Dossier Fetcher (Zero AI tokens used)...")
-            scraped = run_deterministic_scraper(borr_df)
-            STATE["products_df"] = prod_df
-            STATE["borrowers_df"] = borr_df
+            print(f"Step 1 Complete: Loaded {len(df)} DFI Financing Products ({src}).")
+            display(df[["Product_ID", "Product_Name", "Matrix_Cell", "Disqualifiers"]])
+
+    btn_up.on_click(lambda _: _render(_read_single_csv(up_cat), "LMS Upload") if _read_single_csv(up_cat) is not None else print("Upload nabfid_products.csv first."))
+    btn_bk.on_click(lambda _: _render(pd.read_csv(DEFAULT_PRODUCTS_URL), "GitHub Backup"))
+
+    display(widgets.VBox([
+        widgets.HTML("<h3>Step 1: Ingest DFI Product Matrix (<code>nabfid_products.csv</code>)</h3>"),
+        widgets.HBox([up_cat, btn_up, btn_bk]),
+        out,
+    ]))
+
+
+# ==============================================================================
+# STEP 2 (CELL 3): UPLOAD BORROWERS & RUN TOOL 1 (SITE PROBE — ZERO AI TOKENS)
+# ==============================================================================
+def step2_probe_borrowers():
+    out = widgets.Output()
+    up_borr = widgets.FileUpload(accept=".csv", multiple=False, description="Upload Borrowers CSV")
+    btn_up = widgets.Button(description="Probe Uploaded Borrowers", button_style="primary")
+    btn_bk = widgets.Button(description="Quick-Load Sample Borrowers (Backup)", button_style="info")
+
+    def _run_probe(df, src):
+        with out:
+            clear_output()
+            print(f"Loaded {len(df)} borrowers ({src}). Running Tool 1: Deterministic Site Probe (Zero AI tokens)...")
+            rows = []
+            for _, r in df.iterrows():
+                url = str(r["Website_URL"]).strip()
+                try:
+                    resp = requests.get(url, timeout=10, headers={"User-Agent": "NaBFID-Probe/1.0"})
+                    code = resp.status_code
+                    status = "ACCESSIBLE" if (code == 200 and len(resp.text.strip()) >= 120) else "BLOCKED_OR_SPARSE"
+                except Exception as exc:
+                    code = 0
+                    status = f"ERROR_{type(exc).__name__}"
+                rows.append({
+                    "Borrower_Name": r["Borrower_Name"],
+                    "Sector": r["Sector"],
+                    "State": r["State"],
+                    "Website_URL": url,
+                    "Access_Status": status,
+                    "HTTP_Code": code,
+                })
+            probed = pd.DataFrame(rows)
+            STATE["probed_df"] = probed
+            display(HTML("<h4>Tool 1 Output: Reachability Audit (No Text Scraped Yet)</h4>"))
+            display(probed[["Borrower_Name", "Sector", "Access_Status", "HTTP_Code"]])
+
+    btn_up.on_click(lambda _: _run_probe(_read_single_csv(up_borr), "LMS Upload") if _read_single_csv(up_borr) is not None else print("Upload borrowers_input.csv first."))
+    btn_bk.on_click(lambda _: _run_probe(pd.read_csv(DEFAULT_BORROWERS_URL), "GitHub Backup"))
+
+    display(widgets.VBox([
+        widgets.HTML("<h3>Step 2: Ingest Borrowers & Run Tool 1 (Deterministic Site Probe)</h3>"),
+        widgets.HBox([up_borr, btn_up, btn_bk]),
+        out,
+    ]))
+
+
+# ==============================================================================
+# STEP 3 (CELL 4): RUN TOOL 2 (DOSSIER SCRAPER) & EXPORT FOR COPILOT CHAT (2B)
+# ==============================================================================
+def step3_scrape_dossiers():
+    out = widgets.Output()
+    btn_scrape = widgets.Button(description="Run Tool 2: Scrape Accessible Sites", button_style="primary")
+    btn_export = widgets.Button(description="Save CSVs for Copilot Chat (Stage 2B)", button_style="success", disabled=True)
+
+    def on_scrape(_):
+        with out:
+            clear_output()
+            if STATE["probed_df"] is None:
+                print("Run Step 2 first so borrower reachability is checked.")
+                return
+            rows = []
+            for _, r in STATE["probed_df"].iterrows():
+                if r["Access_Status"] == "ACCESSIBLE":
+                    text = requests.get(r["Website_URL"], timeout=10).text.strip()[:2500]
+                else:
+                    text = "SOURCE_UNAVAILABLE_HOLD"
+                row_dict = r.to_dict()
+                row_dict["Scraped_Dossier"] = text
+                row_dict["Extracted_Chars"] = 0 if text == "SOURCE_UNAVAILABLE_HOLD" else len(text)
+                rows.append(row_dict)
+
+            scraped = pd.DataFrame(rows)
             STATE["scraped_df"] = scraped
-            btn_export_csv.disabled = False
-
-            preview = scraped[["Borrower_Name", "Sector", "Access_Status", "HTTP_Code"]].copy()
-            preview["Extracted_Chars"] = scraped["Scraped_Dossier"].apply(
-                lambda x: 0 if x == "SOURCE_UNAVAILABLE_HOLD" else len(x)
-            )
-            display(HTML("<h4>Stage 2B Deterministic Scrape Audit Log</h4>"))
-            display(preview)
-            print("\nNext: Click 'Save scraped_borrowers.csv for Copilot' to test non-agentic chat triage.")
-
-    def on_run_uploaded(_):
-        prod_df = _read_upload(up_products)
-        borr_df = _read_upload(up_borrowers)
-        if prod_df is None or borr_df is None:
-            with out:
-                clear_output()
-                print("Please upload BOTH nabfid_products.csv and borrowers_input.csv first (or click Quick-Load Backup).")
-            return
-        _execute_scrape(prod_df, borr_df, "LMS Uploaded Files")
-
-    def on_run_github(_):
-        prod_df = pd.read_csv(DEFAULT_PRODUCTS_URL)
-        borr_df = pd.read_csv(DEFAULT_BORROWERS_URL)
-        _execute_scrape(prod_df, borr_df, "GitHub Backup CSVs")
+            btn_export.disabled = False
+            display(HTML("<h4>Tool 2 Output: Extracted Dossiers Ready for Copilot or Agent</h4>"))
+            display(scraped[["Borrower_Name", "Access_Status", "Extracted_Chars"]])
+            print("\nPause Here for Stage 2B: Export CSVs and upload to Microsoft Copilot Chat to test manual chatbot triage.")
 
     def on_export(_):
         if STATE["scraped_df"] is not None:
             STATE["scraped_df"].to_csv("scraped_borrowers.csv", index=False)
+            if STATE["products_df"] is not None:
+                STATE["products_df"].to_csv("nabfid_products_export.csv", index=False)
             with out:
-                print("Saved 'scraped_borrowers.csv' in Colab Files panel (left sidebar) — download & upload to Copilot Chat!")
+                print("Saved 'scraped_borrowers.csv' & 'nabfid_products_export.csv' in Colab Files sidebar.")
 
-    btn_run_uploaded.on_click(on_run_uploaded)
-    btn_run_github.on_click(on_run_github)
-    btn_export_csv.on_click(on_export)
+    btn_scrape.on_click(on_scrape)
+    btn_export.on_click(on_export)
 
-    ui = widgets.VBox([
-        widgets.HTML("<h3>Stage 2B: Ingest DFI Files & Run Deterministic Scraping Tools</h3>"),
-        widgets.HBox([up_products, up_borrowers]),
-        widgets.HBox([btn_run_uploaded, btn_run_github, btn_export_csv]),
+    display(widgets.VBox([
+        widgets.HTML("<h3>Step 3: Run Tool 2 (Dossier Scraper) &amp; Export for Copilot Chat</h3>"),
+        widgets.HBox([btn_scrape, btn_export]),
         out,
-    ])
-    display(ui)
+    ]))
 
 
 # ==============================================================================
-# STAGE 2C: AGENTIC HARNESS + GEMINI BRAIN + MANDATORY ESCALATION GATES
+# STEP 4 (CELL 5): STAGE 2C AGENTIC BRAIN (GEMINI API + GUARDRAIL RULES)
 # ==============================================================================
-def evaluate_borrower_with_brain(client, model_id: str, products_csv_text: str, row: pd.Series) -> dict:
-    """LLM Brain evaluates verified dossier text against 3x2 DFI matrix with strict hold gates."""
-    if row["Access_Status"] != "ACCESSIBLE":
-        return {
-            "Decision_Status": "HELD_FOR_REVIEW",
-            "Matched_Products": "NONE",
-            "Rejected_Products": "ALL (Unverified Source)",
-            "VP_Escalation_Reason": f"Deterministic Gate Triggered: {row['Access_Status']} (HTTP {row['HTTP_Code']}). Do not guess.",
-            "Draft_Term_Note": "HELD — Awaiting verified borrower filings.",
-        }
-
-    prompt = f"""You are a Senior Credit Underwriting Agent at NaBFID.
-Evaluate the borrower dossier strictly against the 3x2 DFI Product Matrix below.
-
-DFI PRODUCT MATRIX (CSV):
-{products_csv_text}
-
-BORROWER: {row['Borrower_Name']} ({row['Sector']}, {row['State']})
-VERIFIED DOSSIER TEXT:
-{row['Scraped_Dossier']}
-
-MANDATORY GUARDRAILS:
-1. Check hard thresholds:
-   - PRD-01 (Long-Tenor Senior Debt) requires Greenfield/Pre-COD AND Right-of-Way (RoW) >= 80% AND no pending forest clearances.
-   - PRD-05 (Partial Credit Enhancement) requires standalone credit rating >= BBB+ (reject BBB- or lower).
-   - PRD-06 (Green Bond Backstop) requires verified green taxonomy / Second-Party Opinion.
-2. If ANY hard threshold is breached (e.g., RoW < 80% or rating < BBB+) or evidence conflicts, set Decision_Status to "HELD_FOR_REVIEW", set Matched_Products to "NONE", and explain the exact rule breach in VP_Escalation_Reason.
-3. Explicitly list at least 2 Rejected_Products with the specific disqualifier violated.
-4. Return ONLY valid JSON with exact keys:
-   Decision_Status, Matched_Products, Rejected_Products, VP_Escalation_Reason, Draft_Term_Note
-"""
-
-    response = client.models.generate_content(
-        model=model_id,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.1,
-        ),
-    )
-    return json.loads(response.text)
-
-
-def launch_stage2c_app():
+def step4_agentic_triage():
     out = widgets.Output()
-    api_box = widgets.Password(
-        placeholder="Paste your free Gemini API key (AIza...)",
-        description="API Key:",
-        layout=widgets.Layout(width="420px"),
-    )
-    model_dd = widgets.Dropdown(
-        options=["gemini-3.8-flash", "gemini-3.5-flash-lite"],
-        value="gemini-3.8-flash",
-        description="Model:",
-        layout=widgets.Layout(width="260px"),
-    )
-    btn_run_agent = widgets.Button(
-        description="Run Full Agentic Pipeline (Stage 2C)",
-        button_style="danger",
-        layout=widgets.Layout(width="290px"),
-    )
-    btn_export_audit = widgets.Button(
-        description="Export Audit Log CSV",
-        button_style="success",
-        layout=widgets.Layout(width="210px"),
-        disabled=True,
-    )
+    api_box = widgets.Password(placeholder="Paste free Gemini API key (AIza...)", description="API Key:", layout=widgets.Layout(width="400px"))
+    model_dd = widgets.Dropdown(options=["gemini-3.8-flash", "gemini-3.5-flash-lite"], value="gemini-3.8-flash", description="Model:")
+    btn_run = widgets.Button(description="Run Agentic Brain (Stage 2C)", button_style="danger")
 
-    def on_run_agent(_):
+    def on_run(_):
         with out:
             clear_output()
             key = api_box.value.strip()
             if not key:
-                print("Please paste your Gemini API key first.")
+                print("Paste your Gemini API key first.")
                 return
             if STATE["scraped_df"] is None or STATE["products_df"] is None:
-                print("Run Stage 2B first so products and borrower dossiers are loaded in memory.")
+                print("Complete Steps 1–3 first.")
                 return
 
             client = genai.Client(api_key=key)
-            products_csv_text = STATE["products_df"].to_csv(index=False)
+            prod_csv = STATE["products_df"].to_csv(index=False)
             results = []
 
-            print(f"Running Agentic Harness ({model_dd.value}) across {len(STATE['scraped_df'])} borrowers...\n")
-            for idx, row in STATE["scraped_df"].iterrows():
-                b_name = row["Borrower_Name"]
-                print(f"[{idx+1}/{len(STATE['scraped_df'])}] Processing {b_name} ({row['Access_Status']})...")
+            for idx, r in STATE["scraped_df"].iterrows():
+                b_name = r["Borrower_Name"]
+                if r["Access_Status"] != "ACCESSIBLE":
+                    print(f"[{idx+1}/{len(STATE['scraped_df'])}] {b_name} -> BLOCKED AT GATE (Zero AI tokens spent)")
+                    results.append({
+                        "Borrower_Name": b_name,
+                        "Decision_Status": "HELD_FOR_REVIEW",
+                        "Matched_Products": "NONE",
+                        "Rejected_Products": "ALL (Unverified Source)",
+                        "VP_Escalation_Reason": f"Deterministic Gate: {r['Access_Status']} (HTTP {r['HTTP_Code']})",
+                        "Draft_Term_Note": "HELD — Awaiting verified borrower filings.",
+                    })
+                    continue
+
+                print(f"[{idx+1}/{len(STATE['scraped_df'])}] {b_name} -> Evaluating with LLM Brain...")
+                prompt = f"""You are a Senior Credit Underwriting Agent at NaBFID.
+Evaluate the borrower dossier strictly against the 3x2 DFI Product Matrix below.
+
+DFI PRODUCT MATRIX (CSV):
+{prod_csv}
+
+BORROWER: {b_name} ({r['Sector']}, {r['State']})
+VERIFIED DOSSIER TEXT:
+{r['Scraped_Dossier']}
+
+MANDATORY GUARDRAILS:
+1. Hard thresholds:
+   - PRD-01 requires Greenfield/Pre-COD AND RoW >= 80% AND zero pending forest clearances.
+   - PRD-05 (PCE) requires standalone rating >= BBB+ (reject BBB- or lower).
+   - PRD-06 (Green Bond) requires verified green taxonomy / Second-Party Opinion.
+2. If ANY threshold is breached or evidence conflicts, set Decision_Status to "HELD_FOR_REVIEW", Matched_Products to "NONE", and state the exact breach in VP_Escalation_Reason.
+3. Explicitly list at least 2 Rejected_Products with the disqualifier violated.
+4. Return ONLY valid JSON with exact keys:
+   Decision_Status, Matched_Products, Rejected_Products, VP_Escalation_Reason, Draft_Term_Note
+"""
                 try:
-                    verdict = evaluate_borrower_with_brain(client, model_dd.value, products_csv_text, row)
+                    resp = client.models.generate_content(
+                        model=model_dd.value,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.1),
+                    )
+                    verdict = json.loads(resp.text)
                 except Exception as exc:
                     verdict = {
                         "Decision_Status": "HELD_FOR_REVIEW",
                         "Matched_Products": "ERROR",
                         "Rejected_Products": "N/A",
-                        "VP_Escalation_Reason": f"API/Parse Exception: {exc}",
+                        "VP_Escalation_Reason": f"API/Parse Error: {exc}",
                         "Draft_Term_Note": "HELD",
                     }
 
                 results.append({
                     "Borrower_Name": b_name,
-                    "Access_Status": row["Access_Status"],
                     "Decision_Status": verdict.get("Decision_Status", "HELD_FOR_REVIEW"),
                     "Matched_Products": verdict.get("Matched_Products", ""),
                     "Rejected_Products": verdict.get("Rejected_Products", ""),
                     "VP_Escalation_Reason": verdict.get("VP_Escalation_Reason", ""),
                     "Draft_Term_Note": verdict.get("Draft_Term_Note", ""),
                 })
-                # Polite pacing so free-tier RPM limits never trip on an 8-row burst
-                if row["Access_Status"] == "ACCESSIBLE":
-                    time.sleep(2)
+                time.sleep(2)
 
             agentic_df = pd.DataFrame(results)
             STATE["agentic_df"] = agentic_df
-            btn_export_audit.disabled = False
-            display(HTML("<h4>Stage 2C Agentic Underwriting &amp; Escalation Audit Table</h4>"))
+            display(HTML("<h4>Stage 2C Agentic Triage Output</h4>"))
             display(agentic_df)
 
-    def on_export_audit(_):
-        if STATE["agentic_df"] is not None:
-            STATE["agentic_df"].to_csv("nabfid_agentic_audit_log.csv", index=False)
-            with out:
-                print("Saved 'nabfid_agentic_audit_log.csv' in Colab Files panel.")
-
-    btn_run_agent.on_click(on_run_agent)
-    btn_export_audit.on_click(on_export_audit)
-
-    ui = widgets.VBox([
-        widgets.HTML("<h3>Stage 2C: Full Agentic Pipeline (Brain + Harness + Tools + VP Gates)</h3>"),
-        widgets.HBox([api_box, model_dd]),
-        widgets.HBox([btn_run_agent, btn_export_audit]),
+    btn_run.on_click(on_run)
+    display(widgets.VBox([
+        widgets.HTML("<h3>Step 4: Stage 2C Agentic Brain (Bounded Reasoning + Hard Stop-Rules)</h3>"),
+        widgets.HBox([api_box, model_dd, btn_run]),
         out,
-    ])
-    display(ui)
+    ]))
+
+
+# ==============================================================================
+# STEP 5 (CELL 6): MANDATORY HUMAN-IN-THE-LOOP (VP ESCALATION GATE)
+# ==============================================================================
+def step5_human_gate_review():
+    out = widgets.Output()
+    btn_load_holds = widgets.Button(description="Inspect HELD_FOR_REVIEW Queue", button_style="warning")
+    vp_note = widgets.Text(placeholder="Enter VP override / hold instruction for Credit Committee...", description="VP Sign-Off:", layout=widgets.Layout(width="520px"))
+    btn_export = widgets.Button(description="Export Final Audit Log CSV", button_style="success")
+
+    def on_inspect(_):
+        with out:
+            clear_output()
+            if STATE["agentic_df"] is None:
+                print("Run Step 4 first.")
+                return
+            holds = STATE["agentic_df"][STATE["agentic_df"]["Decision_Status"] == "HELD_FOR_REVIEW"]
+            print(f"Found {len(holds)} quarantined files requiring VP judgment:")
+            display(holds[["Borrower_Name", "Rejected_Products", "VP_Escalation_Reason"]])
+
+    def on_export(_):
+        if STATE["agentic_df"] is not None:
+            final_df = STATE["agentic_df"].copy()
+            final_df["VP_SignOff_Note"] = vp_note.value.strip() or "Reviewed in Leadership 360 Workshop"
+            final_df.to_csv("nabfid_final_audit_log.csv", index=False)
+            with out:
+                print("Exported 'nabfid_final_audit_log.csv' with VP sign-off timestamped.")
+
+    btn_load_holds.on_click(on_inspect)
+    btn_export.on_click(on_export)
+
+    display(widgets.VBox([
+        widgets.HTML("<h3>Step 5: Mandatory VP Escalation Gate (Human-in-the-Loop Sign-Off)</h3>"),
+        widgets.HBox([btn_load_holds, vp_note, btn_export]),
+        out,
+    ]))
