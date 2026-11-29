@@ -204,19 +204,42 @@ def step3_scrape_dossiers():
 # ==============================================================================
 # STEP 6 (AFTERNOON): TOOL 3 — POLICY PDF READER (WITH GITHUB BACKUP)
 # ==============================================================================
+def pdf_to_markdown(raw_bytes: bytes) -> str:
+    """Deterministic PDF-to-Markdown preprocessor: extracts pages & normalizes headings/clauses."""
+    reader = PdfReader(io.BytesIO(raw_bytes))
+    md_pages = []
+    for idx, page in enumerate(reader.pages, start=1):
+        txt = page.extract_text() or ""
+        lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+        formatted = []
+        for ln in lines:
+            if re.match(r"^[1-5]\.\s+[A-Z]", ln):
+                formatted.append(f"\n## {ln}")
+            elif re.match(r"^[1-5]\.[1-9]\s+", ln):
+                formatted.append(f"- **{ln}**")
+            else:
+                formatted.append(ln)
+        md_pages.append(f"<!-- Page {idx} -->\n" + "\n".join(formatted))
+    return "\n\n".join(md_pages).strip()
+
+
+# ==============================================================================
+# STEP 6 (AFTERNOON): TOOL 3 — POLICY PDF-TO-MARKDOWN READER (WITH GITHUB BACKUP)
+# ==============================================================================
 def step6_load_policy_pdf():
     out = widgets.Output()
-    up_pdf = widgets.FileUpload(accept=".pdf,.html,.txt,.md", multiple=False, description="Choose Policy PDF", layout=widgets.Layout(width="220px"))
-    btn_up = widgets.Button(description="Load Uploaded Policy", button_style="primary", layout=widgets.Layout(width="195px"))
-    btn_bk = widgets.Button(description="Quick-Load Policy Circular (Backup)", button_style="info", layout=widgets.Layout(width="270px"))
+    up_pdf = widgets.FileUpload(accept=".pdf,.md,.txt", multiple=False, description="Choose Policy PDF", layout=widgets.Layout(width="220px"))
+    btn_up = widgets.Button(description="Convert & Load PDF", button_style="primary", layout=widgets.Layout(width="195px"))
+    btn_bk = widgets.Button(description="Quick-Load Policy MD (Backup)", button_style="info", layout=widgets.Layout(width="260px"))
 
-    def _render_policy(text, src):
-        STATE["policy_text"] = text
+    def _render_policy(md_text, src, raw_kb=None):
+        STATE["policy_text"] = md_text
         with out:
             clear_output()
-            print(f"Step 6 Complete ({src}): Extracted {len(text)} characters from NaBFID Credit Policy Circular.")
-            display(HTML("<h4>Extracted Policy Rulebook Text (Fed to Agent 2: <code>Auditor</code>)</h4>"))
-            print(text[:3500])
+            size_note = f" (compressed {raw_kb:.0f} KB PDF -> {len(md_text)/1024:.1f} KB clean Markdown)" if raw_kb else ""
+            print(f"Step 6 Complete ({src}){size_note}: {len(md_text)} chars ready for Agent 2 (Auditor).")
+            display(HTML("<h4>Converted Policy Markdown (Fed to Agent 2: <code>Auditor</code>)</h4>"))
+            print(md_text[:3500])
 
     def on_up(_):
         raw_bytes, fname = read_uploaded_bytes(up_pdf)
@@ -231,24 +254,28 @@ def step6_load_policy_pdf():
                     clear_output()
                     print("ERROR: pypdf not installed. Run !pip install pypdf in Step 0.")
                 return
-            reader = PdfReader(io.BytesIO(raw_bytes))
-            extracted = "\n".join(page.extract_text() or "" for page in reader.pages).strip()
+            md_text = pdf_to_markdown(raw_bytes)
+            _render_policy(md_text, f"Local PDF Upload ({fname})", raw_kb=len(raw_bytes) / 1024)
         else:
-            extracted = raw_bytes.decode("utf-8", errors="replace").strip()
-        _render_policy(extracted, f"Local Upload ({fname})")
+            md_text = raw_bytes.decode("utf-8", errors="replace").strip()
+            _render_policy(md_text, f"Local Upload ({fname})")
 
     def on_bk(_):
-        raw_html = requests.get(DEFAULT_POLICY_HTML_URL).text
-        clean_text = re.sub(r"<style.*?</style>", "", raw_html, flags=re.DOTALL)
-        clean_text = re.sub(r"<[^>]+>", " ", clean_text)
-        clean_text = re.sub(r"\s+", " ", clean_text).strip()
-        _render_policy(clean_text, "GitHub Circular Backup")
+        api_url = "https://api.github.com/repos/sudhir-voleti/course-related/contents/nabfid_exec/NaBFID_Credit_Policy_v2026.md"
+        headers = {"Accept": "application/vnd.github.raw+json", "Cache-Control": "no-cache"}
+        resp = requests.get(api_url, headers=headers)
+        if resp.status_code != 200:
+            with out:
+                clear_output()
+                print(f"GitHub backup fetch returned HTTP {resp.status_code}. Ensure NaBFID_Credit_Policy_v2026.md is committed.")
+            return
+        _render_policy(resp.text.strip(), "GitHub Markdown Backup")
 
     btn_up.on_click(on_up)
     btn_bk.on_click(on_bk)
 
     display(widgets.VBox([
-        widgets.HTML("<h3>Step 6: Ingest Official Credit Policy PDF (<code>NaBFID_Credit_Policy_v2026.pdf</code>)</h3>"),
+        widgets.HTML("<h3>Step 6: Ingest &amp; Convert Official Credit Policy PDF to Markdown</h3>"),
         widgets.HBox([up_pdf, btn_up, btn_bk]),
         out,
     ]))
