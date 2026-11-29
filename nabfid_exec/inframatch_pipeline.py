@@ -1,6 +1,7 @@
 import io
 import time
 import json
+from datetime import datetime, timezone, timedelta
 import requests
 import pandas as pd
 import ipywidgets as widgets
@@ -17,6 +18,8 @@ except ImportError:
 GITHUB_BASE = "https://raw.githubusercontent.com/sudhir-voleti/course-related/main/nabfid_exec"
 DEFAULT_PRODUCTS_URL = f"{GITHUB_BASE}/nabfid_products.csv"
 DEFAULT_BORROWERS_URL = f"{GITHUB_BASE}/borrowers_input.csv"
+
+IST = timezone(timedelta(hours=5, minutes=30))
 
 STATE = {
     "products_df": None,
@@ -84,7 +87,6 @@ def step1_load_catalog():
     ]))
 
 
-# Alias so either function name works without NameError
 step1_load_catalog_and_policy = step1_load_catalog
 
 
@@ -198,104 +200,4 @@ def step3_scrape_dossiers():
             if IN_COLAB:
                 colab_files.download("scraped_borrowers.csv")
                 if STATE["products_df"] is not None:
-                    colab_files.download("nabfid_products_export.csv")
-
-    btn_scrape.on_click(on_scrape)
-    btn_download.on_click(on_download)
-
-    display(widgets.VBox([
-        widgets.HTML("<h3>Step 3: Run Tool 2 (Dossier Scraper) &amp; Direct Download for Copilot</h3>"),
-        widgets.HBox([btn_scrape, btn_download]),
-        out,
-    ]))
-
-
-# ==============================================================================
-# STEP 4: STAGE 2C AGENTIC BRAIN (EDITABLE PROMPT + HARD THRESHOLDS)
-# ==============================================================================
-DEFAULT_BRAIN_INSTRUCTIONS = """You are a Senior Credit Underwriting Agent at NaBFID.
-Evaluate the borrower dossier strictly against the 3x2 DFI Product Matrix below.
-
-MANDATORY GUARDRAILS:
-1. Hard thresholds:
-   - PRD-01 (Long-Tenor Senior Debt) requires Greenfield/Pre-COD AND Right-of-Way (RoW) >= 80% AND zero pending forest clearances.
-   - PRD-05 (Partial Credit Enhancement) requires standalone credit rating >= BBB+ (reject BBB- or lower).
-   - PRD-06 (Green Bond Backstop) requires verified green taxonomy / Second-Party Opinion.
-2. If ANY threshold is breached (e.g., RoW < 80% or rating < BBB+) or evidence conflicts, set Decision_Status to "HELD_FOR_REVIEW", set Matched_Products to "NONE", and state the exact rule breach in VP_Escalation_Reason.
-3. Explicitly list at least 2 Rejected_Products with the specific disqualifier violated.
-4. Return ONLY valid JSON with exact keys:
-   Decision_Status, Matched_Products, Rejected_Products, VP_Escalation_Reason, Draft_Term_Note"""
-
-
-def step4_agentic_triage():
-    out = widgets.Output()
-    api_box = widgets.Password(placeholder="Paste free Gemini API key (AIza...)", description="API Key:", layout=widgets.Layout(width="390px"))
-    model_dd = widgets.Dropdown(options=["gemini-3.8-flash", "gemini-3.5-flash-lite"], value="gemini-3.8-flash", description="Model:", layout=widgets.Layout(width="250px"))
-    prompt_editor = widgets.Textarea(
-        value=DEFAULT_BRAIN_INSTRUCTIONS,
-        description="Brain Prompt:",
-        layout=widgets.Layout(width="98%", height="185px"),
-    )
-    btn_run = widgets.Button(description="Run Agentic Brain (Stage 2C)", button_style="danger")
-
-    def on_run(_):
-        with out:
-            clear_output()
-            key = api_box.value.strip()
-            if not key:
-                print("Paste your Gemini API key first.")
-                return
-            if STATE["scraped_df"] is None or STATE["products_df"] is None:
-                print("Complete Steps 1–3 first.")
-                return
-
-            client = genai.Client(api_key=key)
-            prod_csv = STATE["products_df"].to_csv(index=False)
-            system_rules = prompt_editor.value.strip()
-            results = []
-
-            for idx, r in STATE["scraped_df"].iterrows():
-                b_name = r["Borrower_Name"]
-                if r["Access_Status"] != "ACCESSIBLE":
-                    print(f"[{idx+1}/{len(STATE['scraped_df'])}] {b_name} -> BLOCKED AT GATE (Zero AI tokens spent)")
-                    results.append({
-                        "Borrower_Name": b_name,
-                        "Decision_Status": "HELD_FOR_REVIEW",
-                        "Matched_Products": "NONE",
-                        "Rejected_Products": "ALL (Unverified Source)",
-                        "VP_Escalation_Reason": f"Deterministic Gate: {r['Access_Status']} (HTTP {r['HTTP_Code']})",
-                        "Draft_Term_Note": "HELD — Awaiting verified borrower filings.",
-                    })
-                    continue
-
-                print(f"[{idx+1}/{len(STATE['scraped_df'])}] {b_name} -> Evaluating against DFI Matrix...")
-                full_prompt = f"""{system_rules}
-
-=== 3x2 DFI PRODUCT MATRIX (CSV) ===
-{prod_csv}
-
-=== BORROWER DOSSIER: {b_name} ({r['Sector']}, {r['State']}) ===
-{r['Scraped_Dossier']}
-"""
-                try:
-                    resp = client.models.generate_content(
-                        model=model_dd.value,
-                        contents=full_prompt,
-                        config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.1),
-                    )
-                    verdict = json.loads(resp.text)
-                except Exception as exc:
-                    verdict = {
-                        "Decision_Status": "HELD_FOR_REVIEW",
-                        "Matched_Products": "ERROR",
-                        "Rejected_Products": "N/A",
-                        "VP_Escalation_Reason": f"API/Parse Error: {exc}",
-                        "Draft_Term_Note": "HELD",
-                    }
-
-                results.append({
-                    "Borrower_Name": b_name,
-                    "Decision_Status": verdict.get("Decision_Status", "HELD_FOR_REVIEW"),
-                    "Matched_Products": verdict.get("Matched_Products", ""),
-                    "Rejected_Products": verdict.get("Rejected_Products", ""),
-                    "VP_Escalation_Reason": verdict.get("VP_
+                    colab_files.download("nab
